@@ -84,20 +84,20 @@ static void write_register(uint8_t address, uint8_t value)
     (void)transfer(address, value);
 }
 
+#if BOARD_HAS_OSD
+/* SPI probing and font upload helpers: only reachable from max7456_init() on
+ * boards with an analog OSD, so keep them out of builds without one. */
 static void end_pending_transaction(void)
 {
-#if BOARD_HAS_OSD
     const uint8_t end = 0xFFU;
     HAL_GPIO_WritePin(MAX7456_CS_PORT, MAX7456_CS_PIN, GPIO_PIN_RESET);
     (void)HAL_SPI_Transmit(&OSD_SPI_HANDLE, &end, 1U, 10U);
     HAL_GPIO_WritePin(MAX7456_CS_PORT, MAX7456_CS_PIN, GPIO_PIN_SET);
     HAL_Delay(1U);
-#endif
 }
 
 static bool configure_spi_mode(uint8_t mode)
 {
-#if BOARD_HAS_OSD
 #if BOARD_OSD_SHARES_DATAFLASH_SPI
     /* The MAX7456 and W25Q128 on the analog Flywoo share SPI3.  Mode 0 is
      * supported by both devices, so keep one bus configuration at runtime. */
@@ -120,10 +120,6 @@ static bool configure_spi_mode(uint8_t mode)
     OSD_SPI_HANDLE.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_64;
 #endif
     return HAL_SPI_Init(&OSD_SPI_HANDLE) == HAL_OK;
-#else
-    (void)mode;
-    return false;
-#endif
 }
 
 static bool wait_nvm(void)
@@ -216,6 +212,8 @@ static bool install_font(void)
     }
     return false;
 }
+
+#endif /* BOARD_HAS_OSD */
 
 static uint8_t font_character(char character)
 {

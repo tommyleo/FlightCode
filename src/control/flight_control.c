@@ -1,5 +1,6 @@
 #include "flight_control.h"
 #include "boot_arm_guard.h"
+#include "arm_failsafe.h"
 
 #include <math.h>
 #include <string.h>
@@ -55,7 +56,7 @@ static uint32_t calibration_started_us;
 static bool calibrated;
 static bool calibration_failed;
 static bool armed;
-static bool arm_switch_was_low;
+static arm_failsafe_t failsafe;
 static boot_arm_guard_t boot_arm_guard;
 static bool arm_calibration_active;
 static bool motor_direction_reversed;
@@ -232,7 +233,7 @@ void flight_control_init(void)
 {
     flight_log_init();
     armed = false;
-    arm_switch_was_low = false;
+    arm_failsafe_reset(&failsafe);
     begin_calibration(false);
 }
 
@@ -320,6 +321,7 @@ void flight_control_update(const imu_sample_t *imu,
     const bool arm_switch = rx->valid &&
         rx->channel_us[settings->arm_channel] >= settings->arm_min_us &&
         rx->channel_us[settings->arm_channel] <= settings->arm_max_us;
+    arm_failsafe_update_switch(&failsafe, rx->valid, arm_switch);
     boot_arm_guard_update(&boot_arm_guard, rx->valid, arm_switch);
     if (boot_arm_guard.blocked) {
         armed = false;
@@ -401,30 +403,41 @@ void flight_control_update(const imu_sample_t *imu,
         return;
     }
 
-    if (!rx->valid || !arm_switch) {
-        if (!arm_switch) {
-            arm_switch_was_low = true;
-        }
-        if (armed) {
-            if (!rx->valid) {
-                flight_log_stop_rx(
-                    rx->loss_reason == SBUS_LOSS_FAILSAFE);
-            } else {
-                flight_log_stop(FLIGHT_LOG_FLAG_STOP_DISARM);
-            }
-        }
+    const arm_failsafe_stage_t failsafe_stage = arm_failsafe_update(
+        &failsafe, armed, rx->valid, throttle, board_micros());
+    if (failsafe_stage == ARM_FAILSAFE_STAGE2) {
+        /* Link still lost after the stage 1 guard time: disarm. */
+        flight_log_stop_rx(rx->loss_reason == SBUS_LOSS_FAILSAFE);
+        armed = false;
+        reset_controller();
+        return;
+    }
+    if (failsafe_stage == ARM_FAILSAFE_NONE && !arm_switch) {
+        if (armed) flight_log_stop(FLIGHT_LOG_FLAG_STOP_DISARM);
         armed = false;
         reset_controller();
         return;
     }
     if (!armed) {
-        if (!arm_switch_was_low || throttle > ARM_THROTTLE_MAX_PERCENT) {
+        if (!arm_failsafe_may_arm(&failsafe, rx->valid, arm_switch,
+                                  throttle, ARM_THROTTLE_MAX_PERCENT)) {
             return;
         }
+        arm_failsafe_arm_started(&failsafe);
         begin_calibration(true);
         return;
     }
 
+    /* Failsafe stage 1: sticks centred, last valid throttle held. */
+    const bool failsafe_stage1 = failsafe_stage == ARM_FAILSAFE_STAGE1;
+    const float control_throttle = failsafe_stage1
+        ? failsafe.held_throttle_percent : throttle;
+    const uint16_t roll_us =
+        failsafe_stage1 ? 1500U : rx->channel_us[roll_ch];
+    const uint16_t pitch_us =
+        failsafe_stage1 ? 1500U : rx->channel_us[pitch_ch];
+    const uint16_t yaw_us =
+        failsafe_stage1 ? 1500U : rx->channel_us[yaw_ch];
 
     update_filter_coefficients(dt, settings->gyro_lpf_hz,
                                settings->dterm_lpf_hz);
@@ -432,18 +445,18 @@ void flight_control_update(const imu_sample_t *imu,
     const float rate_pitch = pt1(&gyro_filter[1], imu->gyro_y_dps - bias_y);
     const float rate_yaw = pt1(&gyro_filter[2], imu->gyro_z_dps - bias_z);
     const float setpoint_roll =
-        rate_setpoint(rx->channel_us[roll_ch], roll_rate_dps);
+        rate_setpoint(roll_us, roll_rate_dps);
     /* Receiver pitch high is nose-down; body pitch positive is nose-up. */
     const float setpoint_pitch =
-        -rate_setpoint(rx->channel_us[pitch_ch], pitch_rate_dps);
+        -rate_setpoint(pitch_us, pitch_rate_dps);
     const float setpoint_yaw =
-        rate_setpoint(rx->channel_us[yaw_ch], yaw_rate_dps);
+        rate_setpoint(yaw_us, yaw_rate_dps);
     float tpa_factor = 1.0f;
     if (tpa_attenuation > 0.0f &&
-        throttle > tpa_breakpoint_percent &&
+        control_throttle > tpa_breakpoint_percent &&
         tpa_breakpoint_percent < 100.0f) {
         tpa_factor = 1.0f - tpa_attenuation *
-            (throttle - tpa_breakpoint_percent) /
+            (control_throttle - tpa_breakpoint_percent) /
             (100.0f - tpa_breakpoint_percent);
     }
     /*
@@ -454,7 +467,7 @@ void flight_control_update(const imu_sample_t *imu,
      * correction always starts from a known zero integral.
      */
     if (!airmode_active &&
-        throttle >= AIRMODE_ACTIVATION_THROTTLE_PERCENT) {
+        control_throttle >= AIRMODE_ACTIVATION_THROTTLE_PERCENT) {
         airmode_active = true;
     }
     float p_term[3], i_term[3], d_unfiltered[3], d_term[3], ff_term[3];
@@ -486,7 +499,8 @@ void flight_control_update(const imu_sample_t *imu,
                           &d_unfiltered[2], &d_term[2], &ff_term[2]);
     const float mixer_yaw = motor_direction_reversed ? -yaw : yaw;
     const float pid_authority = airmode_active ? 1.0f :
-        clampf(throttle / AIRMODE_ACTIVATION_THROTTLE_PERCENT, 0.0f, 1.0f);
+        clampf(control_throttle / AIRMODE_ACTIVATION_THROTTLE_PERCENT,
+               0.0f, 1.0f);
 
     /* Quad X: M1 rear-right, M2 front-right, M3 rear-left, M4 front-left. */
     float correction[4] = {
@@ -503,7 +517,7 @@ void flight_control_update(const imu_sample_t *imu,
     }
     const float available = 100.0f - motor_idle_percent;
     const float requested_base =
-        motor_idle_percent + throttle * available / 100.0f;
+        motor_idle_percent + control_throttle * available / 100.0f;
     float scale = 1.0f;
     float base = requested_base;
     if (airmode_active) {
@@ -547,7 +561,7 @@ void flight_control_update(const imu_sample_t *imu,
     const float pid_output[3] = {roll, pitch, yaw};
     flight_log_record(raw_rates, rates, setpoints, p_term, i_term,
                       d_unfiltered, d_term,
-                      ff_term, motors, throttle,
+                      ff_term, motors, control_throttle,
                       mixer_saturated, main_loop_us, gyro_loop_us,
                       pid_output);
 }
@@ -570,7 +584,7 @@ uint16_t flight_control_get_calibration_samples(void)
 void flight_control_start_calibration(void)
 {
     if (armed) flight_log_stop(FLIGHT_LOG_FLAG_STOP_DISARM);
-    arm_switch_was_low = false;
+    arm_failsafe_reset(&failsafe);
     begin_calibration(false);
 }
 
@@ -578,7 +592,7 @@ void flight_control_emergency_stop(uint8_t log_stop_flag)
 {
     if (armed) flight_log_stop(log_stop_flag);
     armed = false;
-    arm_switch_was_low = false;
+    arm_failsafe_reset(&failsafe);
     reset_controller();
 }
 

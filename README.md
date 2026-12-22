@@ -2,7 +2,7 @@
 
 *Born to race.*
 
-Current release: **1.6.5**.
+Current release: **1.6.6**.
 
 ## FlightCode in action! 🚀
 
@@ -227,6 +227,17 @@ with all four ESC channels detected through their motor signal wires.
 Always perform the first test without propellers. Verify motor order, motor
 direction, gyroscope orientation, receiver failsafe and the arming command
 before installing propellers.
+
+### Receiver failsafe
+
+The link is lost after 100 ms without valid frames or when the receiver
+reports failsafe. While armed, the firmware first enters stage 1 for 0.9 s
+(about 1 s after the last good frame): roll, pitch and yaw are centred and the
+last valid throttle is held, so a short radio glitch does not drop the craft.
+If the link returns with the arm switch still high, flight continues. If it is
+still lost when stage 1 expires, stage 2 disarms the motors. After a stage 2
+disarm the craft never re-arms by itself: lower and raise the arm switch to
+arm again. `tools/test-arm-failsafe.ps1` runs the PC regression for this logic.
 
 ## Direct throttle and storage formats
 

@@ -131,7 +131,7 @@ No settings layout/version or flash storage changes are required for this update
 
 SEQUREH7V2 now identifies as 1.6.2-adc3dma and advertises CURRENT_ADC_DMA. It continuously scans rank 1 VBAT (ADC3 channel 1) and rank 2 current (channel 0), using DMA1 Stream1 independently of motor DMA1 Stream0 and SPI DMA1 Stream4. A 32-byte-aligned AXI SRAM buffer is processed in completed half-buffer callbacks with cache invalidation. Each published raw current value is the mean of 64 pairs; the sample counter counts physical pairs and advances much faster than the former 20 Hz sampler. Existing diagnostic packet fields remain compatible. ADC errors are reported, and a halted stream retains its last acquisition timestamp so the Configurator can mark stale readings.
 
-The 1052 current scale, voltage divider, settings layout and reserved flash addresses are unchanged. Current uses a 100 ms PT1 filter; voltage uses an approximately 2.5 s time constant. The new tools/test-h7-adc-dma.ps1 regression tests the actual DMA processing code with simulated transfers. Hardware compilation and host tests do not validate the physical sensor. Compare USB-only, battery/motors stopped and battery/motors running without propellers before interpreting the measurement. The diagnostic remains unverified on hardware.
+The 1052 current scale, voltage divider, settings layout and reserved flash addresses are unchanged. Current uses a 100 ms PT1 filter; voltage uses an approximately 2.5 s time constant. Hardware compilation and host tests do not validate the physical sensor. Compare USB-only, battery/motors stopped and battery/motors running without propellers before interpreting the measurement. The diagnostic remains unverified on hardware.
 
 
 ## USB recovery build — 2026-10-18
